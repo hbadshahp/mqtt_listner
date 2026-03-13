@@ -5,6 +5,11 @@
 mqtt_client = None
 wlan = None
 
+#Create MQTT lOCK
+import _thread
+
+mqtt_lock = _thread.allocate_lock()
+
 # Relay control state (global for safety watchdog)
 relay_state = False
 relay_on_time = 0
@@ -56,7 +61,12 @@ def publish_relay_status(state_str):
             "gpio_pin": 15
         }
         json_msg = ujson.dumps(status_msg)
-        mqtt_client.publish(status_topic, json_msg)
+        mqtt_lock.acquire()
+        try:
+            mqtt_client.publish(status_topic, json_msg)
+        finally:
+            mqtt_lock.release()
+    
         print(f"Status published: {state_str}")
     except Exception as e:
         print(f"Failed to publish status: {e}")
@@ -74,7 +84,11 @@ def publish_error(error_msg):
             "timestamp": utime.ticks_ms()
         }
         json_msg = ujson.dumps(error_data)
-        mqtt_client.publish(error_topic, json_msg)
+        mqtt_lock.acquire()
+        try:
+            mqtt_client.publish(error_topic, json_msg)
+        finally:
+            mqtt_lock.release()
         print(f"Error published: {error_msg}")
     except Exception as e:
         print(f"Failed to publish error: {e}")
@@ -87,7 +101,7 @@ def mqtt_callback(topic, msg):
         "1" or "ON"  → Turn relay ON (GPIO 15 HIGH)
         "0" or "OFF" → Turn relay OFF (GPIO 15 LOW)
     """
-    global relay_state, relay_on_time
+    global relay_state, relay_on_time, OPTOCOUPLER_PIN
     
     print(f"Message received: Topic: {topic}, Msg: {msg}")
     
@@ -158,10 +172,9 @@ def safety_watchdog():
             publish_relay_status("OFF_SAFETY")
 
 def mqtt_listener_thread():
-
     global mqtt_client
 
-    print("MQTT listener running...")
+    print("MQTT listener thread started")
 
     while True:
 
@@ -169,15 +182,10 @@ def mqtt_listener_thread():
             if mqtt_client is not None:
                 mqtt_client.check_msg()
 
-        except OSError as e:
+        except Exception as e:
+            print("MQTT listener error:", e)
 
-            # ignore not-connected errors
-            if e.args[0] == 128:
-                pass
-            else:
-                print("MQTT listener error:", e)
-
-        utime.sleep_ms(10)
+        utime.sleep_ms(5)
 
 # Connect to MQTT broker
 def connect_mqtt():
@@ -203,7 +211,11 @@ def ensure_mqtt_connected():
     global mqtt_client
     try:
         if mqtt_client is not None:
-            mqtt_client.ping()
+            mqtt_lock.acquire()
+            try:
+                mqtt_client.ping()
+            finally:
+                mqtt_lock.release()
             return True
     except:
         print("MQTT connection lost, reconnecting...")
@@ -237,11 +249,11 @@ def initialize_connections():
     print("Initializing connections...")
     
     # Initialize GPIO 15 for optocoupler control
-    print("Initializing GPIO 15 (Optocoupler control)...")
+    print("Initializing GPIO 6 (Optocoupler control)...")
     global OPTOCOUPLER_PIN
-    OPTOCOUPLER_PIN = Pin(15, Pin.OUT)
+    OPTOCOUPLER_PIN = Pin(6, Pin.OUT)
     OPTOCOUPLER_PIN.off()  # Safe default state
-    print("GPIO 15 initialized: OFF (safe state)")
+    print("GPIO 6 initialized: OFF (safe state)")
     
     # Connect to WiFi
     if not connect_wifi():
@@ -253,7 +265,6 @@ def initialize_connections():
     if not connect_mqtt():
         raise Exception("Failed to connect to MQTT")
     
-    import _thread
     _thread.start_new_thread(mqtt_listener_thread, ())
     
     print("All connections established successfully")
@@ -325,6 +336,7 @@ def background_tasks_loop():
     print("MQTT callback active for relay control on:", mqtt_subscribe_topic)
     
     while True:
+        print("Loop alive")
         current_time = utime.ticks_ms()
         
         # Safety watchdog check
@@ -389,10 +401,13 @@ def background_tasks_loop():
                 "die_height": shared_vars['die_height_str']
             }
             json_msg = ujson.dumps(card_id_json)
+            mqtt_lock.acquire()
             try:
                 mqtt_client.publish(topic_pub3, json_msg)
-            except:
-                print("MQTT publish failed")
+            except Exception as e:
+                print("MQTT publish failed:", e)
+            finally:
+                mqtt_lock.release()
                 
             # Publish count data
             current_count = shared_vars['object_count']
@@ -405,11 +420,14 @@ def background_tasks_loop():
                     count_msg = "e00000000000000000000002 " + client_id_str + str(1) + shared_vars['die_height_str']
                     print(f"Publishing no-EPC count: {count_msg}")
                 
+                mqtt_lock.acquire()
                 try:
                     mqtt_client.publish(topic_pub2, count_msg)
                     last_published_count = current_count
-                except:
-                    print("MQTT publish failed")
+                except Exception as e:
+                    print("MQTT publish failed:", e)
+                finally:
+                    mqtt_lock.release()
             
             # Periodic relay status publish
             if utime.ticks_diff(current_time, last_status_publish) >= STATUS_PUBLISH_INTERVAL:
@@ -542,7 +560,12 @@ def main_single_threaded():
                             count_msg = "e00000000000000000000002 " + client_id_str + str(current_count) + shared_vars['die_height_str']
                             print(f"Publishing no-EPC: {count_msg}")
                         
-                        mqtt_client.publish(topic_pub2, count_msg)
+                        
+                        mqtt_lock.acquire()
+                        try:
+                            mqtt_client.publish(topic_pub2, count_msg)
+                        finally:
+                            mqtt_lock.release()
                         last_published_count = current_count
                     except:
                         pass
@@ -555,11 +578,6 @@ def main_single_threaded():
                         
                 last_mqtt_publish = current_time
             
-            # MQTT check
-            try:
-                mqtt_client.check_msg()
-            except:
-                pass
         
         utime.sleep_us(200)
 
@@ -593,3 +611,4 @@ def main():
 # Start the program
 if __name__ == "__main__":
     main()
+
